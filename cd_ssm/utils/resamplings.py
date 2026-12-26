@@ -1,61 +1,12 @@
 """
-Implementation of conditional multinomial and killing resampling algorithms.
+Implementation of conditional multinomial resampling.
 """
 from functools import partial
-from typing import Callable
 
 import jax
 import jax.numpy as jnp
 from chex import Array, PRNGKey
 from jax.scipy.special import logsumexp
-
-
-def dynamic(resampling_fn: Callable, threshold: float, key: PRNGKey, weights: Array, i: int, j: int, conditional: bool = True) -> Array:
-    """
-    Dynamic resampling. The weights are assumed to be normalised already.
-    This function should be closed over with a predefined resampling function and threshold: 
-
-        e.g. 
-        threshold = 0.5
-        resampler = multinomial
-        def resampling_fn(key, weights, i, j, conditional):
-            return dynamic(resampler, threshold, key, weights, i, j, conditional)
-    
-    Parameters
-    ----------
-    key:
-        Random number generator key.
-    weights:
-        Weights of the particles.
-    i, j:
-        Conditional indices: the resampling is conditioned on the fact that the ancestor at index j is equal to i.
-    conditional:
-        If True, the resampling is conditional on the fact that the ancestor at index j is equal to i.
-        Otherwise, it's the standard resampling
-    threshold:
-        Is a fraction defining the threshold ESS (against the number of particles) that must be met before resampling.
-        
-    Returns
-    -------
-    indices:
-        Indices of the resampled particles.
-    """
-    N = weights.shape[0]
-    # jax.debug.print("resampling weights shape: {}", weights.shape)    # output: (N,)
-    _ess = 1.0 / jnp.sum(weights**2)
-
-    def resample(_):
-        return resampling_fn(key, weights, i, j, conditional)
-
-    def skip(_):
-        return jnp.arange(N)
-
-    return jax.lax.cond(
-        _ess < N * threshold,
-        resample,
-        skip,
-        operand=None,
-    )
 
 
 def multinomial(key: PRNGKey, weights: Array, i: int, j: int, conditional: bool = True) -> Array:
@@ -83,6 +34,30 @@ def multinomial(key: PRNGKey, weights: Array, i: int, j: int, conditional: bool 
     if conditional:
         indices = indices.at[j].set(i)
     return indices
+
+
+@partial(jax.jit, static_argnums=(1,))
+def normalize(log_weights: Array, log_space=False) -> Array:
+    """
+    Normalize log weights to obtain normalised weights.
+
+    Parameters
+    ----------
+    log_weights:
+        Log weights to normalize.
+    log_space:
+        If True, the output is in log space. Otherwise, the output is in natural space.
+
+    Returns
+    -------
+    log_weights/weights:
+        Normalised weights.
+    """
+    log_weights = log_weights - jnp.max(log_weights)
+    log_weights = log_weights - logsumexp(log_weights)
+    if log_space:
+        return log_weights
+    return jnp.exp(log_weights)
 
 
 def killing(key: PRNGKey, weights: Array, i: int, j: int, conditional: bool = True) -> Array:
@@ -132,26 +107,3 @@ def killing(key: PRNGKey, weights: Array, i: int, j: int, conditional: bool = Tr
     idx = idx.at[j].set(i)
 
     return idx
-
-
-@partial(jax.jit, static_argnums=(1,))
-def normalize(log_weights: Array, log_space=False) -> Array:
-    """
-    Normalize log weights to obtain unnormalized weights.
-
-    Parameters
-    ----------
-    log_weights:
-        Log weights to normalize.
-    log_space:
-        If True, the output is in log space. Otherwise, the output is in natural space.
-
-    Returns
-    -------
-    log_weights/weights:
-        Unnormalized weights.
-    """
-    log_weights -= logsumexp(log_weights)
-    if log_space:
-        return log_weights
-    return jnp.exp(log_weights)
