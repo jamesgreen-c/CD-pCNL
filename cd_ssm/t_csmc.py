@@ -16,7 +16,7 @@ def kernel(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable, Call
            M_t: Union[tuple[Callable, Callable], tuple[Callable, Callable, Any]],
            Gamma_t: Union[Callable, tuple[Callable, Any]],
            resampling_func: Callable, ancestor_move_func: Callable, N: int, backward: bool = False,
-           conditional: bool = True):
+           conditional: bool = True, forward_weight=None):
     """
     Generic cSMC kernel.
 
@@ -50,6 +50,8 @@ def kernel(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable, Call
         Whether to run the backward sampling kernel.
     conditional:
         Whether to do conditional SMC or just SMC.
+    forward_weight:
+        Optional simplified log G_t for the forward pass. Backward sampling always uses log Q_t.
 
     Returns
     -------
@@ -61,7 +63,7 @@ def kernel(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable, Call
     """
 
     As, Gamma_params, Gamma_t, key_backward, log_ws, xs = forward_pass(key, x_star, b_star, M_0, Gamma_0, M_t, Gamma_t,
-                                                                       resampling_func, N, conditional)
+                                                                       resampling_func, N, conditional, forward_weight)
 
     #################################
     #        Backward pass          #
@@ -77,7 +79,7 @@ def kernel(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable, Call
 def forward_pass(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable, Callable], Gamma_0: Callable,
                  M_t: Union[tuple[Callable, Callable], tuple[Callable, Callable, Any]],
                  Gamma_t: Union[Callable, tuple[Callable, Any]],
-                 resampling_func: Callable, N: int, conditional=True):
+                 resampling_func: Callable, N: int, conditional=True, forward_weight=None):
     """
         Forward pass of the cSMC kernel.
 
@@ -152,7 +154,10 @@ def forward_pass(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable
         if conditional:
             x_t = tree_map(lambda xt_, xs_t_: xt_.at[b_star_t].set(xs_t_), x_t, x_star_t)
 
-        log_w_t = Gamma_t(x_t_m_1, x_t, Gamma_params_t) - M_t_logpdf(x_t_m_1, x_t, M_t_params)
+        if forward_weight is None:
+            log_w_t = Gamma_t(x_t_m_1, x_t, Gamma_params_t) - M_t_logpdf(x_t_m_1, x_t, M_t_params)
+        else:
+            log_w_t = forward_weight(x_t_m_1, x_t, Gamma_params_t)
         log_w_t = normalize(log_w_t, log_space=True)
         w_t = jnp.exp(log_w_t)
 
@@ -169,9 +174,8 @@ def forward_pass(key: PRNGKey, x_star: Array, b_star: Array, M_0: tuple[Callable
                                        (w0, x0),
                                        inputs)
     # Insert initial weight and particle
-    log_ws = jnp.insert(log_ws, 0, log_w0, axis=0)
-    # xs = jnp.insert(xs, 0, x0, axis=0)
-    xs = tree_map(lambda xs_, x0_: jnp.insert(xs_, 0, x0_, axis=0), xs, x0)
+    log_ws = jnp.concatenate((log_w0[None], log_ws))
+    xs = tree_map(lambda xs_, x0_: jnp.concatenate((x0_[None], xs_)), xs, x0)
     return As, Gamma_params, Gamma_t, key_backward, log_ws, xs
 
 
@@ -198,6 +202,8 @@ def backward_sampling_pass(key, Gamma_func, Gamma_params, b_star_T, xs, log_ws, 
         Function to move the last ancestor indices.
     conditional:
         Whether to do conditional SMC or just SMC.
+    forward_weight:
+        Optional simplified log G_t for the forward pass. Backward sampling always uses log Q_t.
 
     Returns
     -------
@@ -226,15 +232,14 @@ def backward_sampling_pass(key, Gamma_func, Gamma_params, b_star_T, xs, log_ws, 
     def body(x_t, inp):
         op_key, xs_t_m_1, log_w_t_m_1, Gamma_params_t = inp
         Gamma_log_w = Gamma_func(xs_t_m_1, x_t, Gamma_params_t)
-        Gamma_log_w -= jnp.max(Gamma_log_w)
         log_w = Gamma_log_w + log_w_t_m_1
         w = normalize(log_w)
         B_t_m_1 = jax.random.choice(op_key, w.shape[0], p=w, shape=())
-        x_t_m_1 = tree_map(lambda x: x[B_t_m_1], xs_t_m_1)
+        # Do not turn an undefined categorical law into a plausible ancestor.
+        valid = jnp.all(jnp.isfinite(w))
+        x_t_m_1 = tree_map(lambda x: jnp.where(valid, x[B_t_m_1], jnp.nan), xs_t_m_1)
         return x_t_m_1, (x_t_m_1, B_t_m_1)
 
-    # Reverse arrays, ideally, should use jax.lax.scan(reverse=True) but it is simpler this way due to insertions.
-    # xs[-2::-1] is the reversed list of xs[:-1], I know, not readable... Same for log_ws.
     Gamma_params = tree_map(lambda x: x[::-1], Gamma_params)
     inps = keys[:-1], tree_map(lambda x: x[-2::-1], xs), log_ws[-2::-1], Gamma_params
 
@@ -242,9 +247,8 @@ def backward_sampling_pass(key, Gamma_func, Gamma_params, b_star_T, xs, log_ws, 
     _, (xs, Bs) = jax.lax.scan(body, x_T, inps)
 
     # Insert last ancestor and particle
-    # xs = jnp.insert(xs, 0, x_T, axis=0)
-    xs = tree_map(lambda xs_, xT_: jnp.insert(xs_, 0, xT_, axis=0), xs, x_T)
-    Bs = jnp.insert(Bs, 0, B_T, axis=0)
+    xs = tree_map(lambda xs_, xT_: jnp.concatenate((xT_[None], xs_)), xs, x_T)
+    Bs = jnp.concatenate((B_T[None], Bs))
     return tree_map(lambda x: x[::-1], xs), Bs[::-1]
 
 
@@ -288,12 +292,10 @@ def backward_scanning_pass(key, As, b_star_T, xs, log_w_T, ancestor_move_func):
         x_t_m_1 = tree_map(lambda x: x[B_t_m_1], xs_t_m_1)
         return B_t_m_1, (x_t_m_1, B_t_m_1)
 
-    # xs[-2::-1] is the reversed list of xs[:-1], I know, not readable...
     inps = tree_map(lambda x: x[-2::-1], xs), As[::-1]
     _, (xs, Bs) = jax.lax.scan(body, B_T, inps)
 
-    # xs = jnp.insert(xs, 0, x_T, axis=0)
-    xs = tree_map(lambda xs_, xT_: jnp.insert(xs_, 0, xT_, axis=0), xs, x_T)
-    Bs = jnp.insert(Bs, 0, B_T, axis=0)
-    
+    xs = tree_map(lambda xs_, xT_: jnp.concatenate((xT_[None], xs_)), xs, x_T)
+    Bs = jnp.concatenate((B_T[None], Bs))
+
     return tree_map(lambda x: x[::-1], xs), Bs[::-1]
