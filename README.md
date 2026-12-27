@@ -1,149 +1,270 @@
-# Continuous-Discrete preconditioned Crank--Nicolson
+# CD-pCN(L)
 
-This repository implements and experiments with **CD-pCN**, a local particle Markov kernel for smoothing in continuous-discrete state-space models (CD-SSMs).
+JAX implementation of CD-pCN and CD-pCNL for continuous-discrete smoothing.
+The comparison kernels are bootstrap CSMC and ordinary Metropolis pCN.
+All data are synthetic.
 
-The repository focuses on empirical comparison between transformed-space cSMC and CD-pCN on a continuous-time Ornstein--Uhlenbeck model. Full details of the algorithmic derivation are given in `cd_pcn.pdf`.
+## Installation
 
-This project builds upon preliminary work by **Axel Finke and Adrien Corenflos (2024)** and **Christopher Stanton and Alexandros Beskos (2025)**. The code is also heavily inspired by the implementation style of Corenflos.
+From the extracted `CD-pCNL` directory, in your Python environment
 
-## Model
-
-The experiments use a continuous-time linear Gaussian state-space model. The latent process is an Ornstein--Uhlenbeck diffusion,
-
-$$
-dX_t = -\phi X_t\,dt + \sigma_x\,dW_t,
-$$
-
-observed at discrete times through Gaussian measurements,
-
-$$
-Y_k \mid X_{t_k} \sim \mathcal N(X_{t_k}, \sigma_y^2 I).
-$$
-
-Each latent segment is represented in transformed form as
-
-$$
-z_t = (u_t, e_t),
-$$
-
-where $u_t$ is the Wiener-path component and $e_t = X(s_t)$ is the endpoint at observation time $s_t$. The Brownian path and endpoint are used to reconstruct the corresponding continuous-time bridge segment.
-
-
-## Experiments
-
-### 1. ESJD experiment
-
-The ESJD experiment is the principal benchmark in this repository. It applies each kernel for one step, reconstructs the corresponding continuous-time paths, and records how far the reconstructed latent trajectory moves. This provides a direct diagnostic of local mixing: a kernel with larger ESJD is making larger moves through the smoothing distribution, subject to remaining stable and target-invariant.
-
-For transformed CD-SSM states $z_t=(u_t,e_t)$, the continuous-time bridge segment is reconstructed as
-
-$$
-v_t = H_t(u_t; e_{t-1}, e_t),
-$$
-
-where $H_t$ maps the Wiener-path component and adjacent endpoints into the latent path segment over $[s_{t-1},s_t]$. For a Markov kernel producing a transition
-
-$$
-Z^{(m)}_{1:T}
-\mapsto
-\widetilde Z^{(m)}_{1:T},
-$$
-
-The reconstructed paths are written as
-
-```math
-V^{(m)}_{1:T}
-=
-H\!\left(Z^{(m)}_{1:T}\right),
-\qquad
-\widetilde V^{(m)}_{1:T}
-=
-H\!\left(\widetilde Z^{(m)}_{1:T}\right),
-```
-and the ESJD estimator is
-
-```math
-\widehat{\mathrm{ESJD}}
-=
-\frac{1}{M}
-\sum_{m=1}^{M}
-\left\|
-\widetilde V^{(m)}_{1:T}
--
-V^{(m)}_{1:T}
-\right\|^2.
+```bash
+python -m pip install -e ".[test]"
+python -m pytest -q
 ```
 
-#### ESJD vs dimension
+Use Python 3.11 or newer. Both the editable install above and
+`python -m pip install -r requirements.txt` request `jax[cuda12]==0.10.1`
+with the CUDA 12 libraries. GPU execution requires a compatible NVIDIA
+driver. Check that the following command lists your GPU before running
+experiments, which enable double precision.
 
-<p align="center">
-  <img src="esjd_vs_d.png" alt="ESJD vs dimension for cSMC and CD-pCN" width="650">
-</p>
+```bash
+python -c "import jax; print(jax.devices('gpu'))"
+```
 
----
+## Linear experiment
 
-### 2. Trace experiment
+Run the three sweeps sequentially, then generate the two scaling panels and
+the prior-variance figure.
 
-The trace experiment runs $M$ chains of repeated kernel applications. Each iteration consists of a filtering pass followed by backward sampling, producing a new smoothing trajectory sample. The resulting traces are used to inspect the behaviour of the Markov kernels over repeated applications, including ESS, mixing and convergence, and mean paths.
+```bash
+python -m experiments.linear.distribute
+python -m experiments.linear.analysis
+```
 
-#### Mean path comparison
+The default, `--sweep all` and `--sweep paper` select the same design.
+This follows the independent one-step methodology of [Corenflos and Finke's
+LGSSM experiment](https://github.com/AdrienCorenflos/particle_mala/tree/83f62f6ede504b36cc0d76932dcd670d9e16a5aa/experiments/lgssm_scaling).
+The four kernels are CD-CSMC (`csmc`), global pCN (`pcn`), CD-pCN (`cd-pcn`)
+and CD-pCNL (`cd-pcnl`). The three particle kernels use 31 free particles
+plus the reference, conditional killing resampling, forced final selection
+with a Metropolis correction, and backward sampling. Global pCN uses one
+Metropolis proposal for the whole path. The numerical mesh has eight steps
+per observation interval by default.
 
-<p align="center">
-  <img src="csmc_d_25_mean_paths.png" alt="Mean paths from cSMC" width="520">
-  <img src="pcn_d_25_mean_paths.png" alt="Mean paths from CD-pCNL" width="520">
-</p>
----
+The model is a Gaussian random walk with observation spacing and noise variance
+one. The initial variance and increment variance both equal the prior variance.
+All coordinates are independent. The scaling grids use unique integer values
+from NumPy logspace.
 
-### 3. Adaptation experiment
+| Sweep | Varying quantity | Fixed settings |
+| --- | --- | --- |
+| Dimension | 34 dimensions from 1 to 100 | T = 25, variance = 1 |
+| Horizon | 59 observation counts from 1 to 1,000 | D = 10, variance = 1 |
+| Prior variance | 91 values from 10⁻⁶ to 10³, spaced by 0.1 on the log10 scale | D = T = 10 |
 
-The adaptation experiment studies the tuning behaviour of the two CD-pCN parameters:
+The horizon grid omits 25. The horizon and variance grids share one setting
+at D = T = 10 and unit variance. The launcher runs 183 distinct settings
+per kernel, or 732 configurations per seed. With K = 50 and M = 1,000
+this entails 36.6 million transitions. Each configuration saves independently.
+Rerun the same command to skip completed configurations. Use `--dry-run`
+to inspect commands, `--i 0` to run only the first configuration, or
+`--verbose` to print device and metric details.
 
-- $\delta_t$, controlling the Gaussian random-walk scale for endpoint moves;
-- $\rho_t$, controlling the pCN correlation for Wiener-path moves.
+For a small trial covering all three sweeps use
 
-The experiment targets a chosen acceptance rate and tracks how $\delta$ and $\rho$ evolve under the adaptation routine. Increasing $\delta$ makes endpoint proposals less local, while decreasing $\rho$ makes Wiener-path proposals less correlated with the current path. The purpose is to check adaptation of these parameters results in the expected decrease / increase in replacement rate of consecutive smoothing samples, as well as the how the parameters scale with dimension $D$.
+```bash
+python -m experiments.linear.distribute --K 2 --M 20 --batch-size 10 \
+    --dimensions 1 10 --horizons 1 10 --variances .1 1 10 \
+    --N 3 --mesh-num 2 --output results/pilot
+python -m experiments.linear.analysis --output results/pilot --plots plots/pilot
+```
 
+### Independent one-step jumps
 
-## Repository structure
+For each of K independent simulated datasets, draw M independent paths from
+the exact smoothing law via Kalman FFBS and conditional OU bridges. Apply
+one kernel transition to each path. Replicates share observations within a
+dataset. All four kernels see matched data and starting paths for a fixed
+seed, model, mesh and design. Generation and updates use bounded batches
+(`--batch-size 10` by default). Reduce this if GPU memory is limited.
+Each replicate has its own random keys, including in a shorter final batch.
 
-```text
-CD-pCNL/
-├── cd_ssm/
-│   ├── adaptation.py          # Tuning routines for CD-pCN parameters
-│   ├── bridge.py              # Bridge reconstruction from Wiener path and endpoints
-│   ├── brownian.py            # Brownian path simulation utilities
-│   ├── csmc.py                # Conditional SMC kernels
-│   ├── delyon_hu.py           # Delyon--Hu correction terms
-│   ├── euler.py               # Euler simulation and transition log-density utilities
-│   ├── pcn.py                 # pCN proposal utilities
-│   ├── t_cd_pcn.py            # CD-pCN kernel implementation
-│   ├── t_csmc.py              # Transformed-space cSMC implementation
-│   └── utils/
-│       ├── kalman/
-│       │   ├── filtering.py
-│       │   ├── sampling.py
-│       │   └── smoothing.py
-│       ├── math.py
-│       ├── plotting.py
-│       ├── resamplings.py
-│       └── printing.py
-├── experiments/
-│   └── ornstein_uhlenbeck/
-│       ├── model.py           # Continuous-time LGSSM / OU model
-│       ├── kernels.py         # Kernel construction for the OU experiments
-│       ├── esjd/
-│       │   ├── experiment.py  # One-step ESJD experiment
-│       │   ├── analysis.py    # ESJD result aggregation and plotting
-│       │   └── results/
-│       ├── trace/
-│       │   ├── experiment.py  # Repeated MCMC trace experiment
-│       │   ├── analysis.py
-│       │   └── results/
-│       └── adaptation/
-│           ├── experiment.py  # Delta/rho adaptation experiment
-│           ├── analysis.py
-│           └── results/
-├── cd_pcn.pdf                 # Algorithm derivation and theoretical background
-├── requirements.txt
-├── setup.py
-└── README.md
+For dataset k and time t the stored statistic is
+
+$$
+J_{k,t} = \frac{1}{M}\sum_{m=1}^M
+\left\|\widetilde X_{k,m,t} - X_{k,m,t}\right\|_2^2.
+$$
+
+`data.npz` stores `esjd` of shape (K, T), observation times and per-dataset
+path ESJD, move rate, independent-draw reference ESJD and kernel times.
+The main figure averages J over times and datasets. Ribbons show one
+standard error across independent dataset means. `--details` adds a
+time profile for each result. At T = 1 only the initial state is updated,
+and path ESJD equals endpoint ESJD. Otherwise path ESJD uses the
+time-normalised trapezoidal integral of the squared displacement.
+
+The default endpoint scales are D⁻¹ for CD-pCN and D⁻¹ᐟ³ for CD-pCNL.
+The two local proposals retain the Wiener correlation 1 − 0.5 D⁻⁰·².
+Global pCN retains the prior-variance and horizon dependent correlation
+in `experiments/linear/experiment.py`. Use `--delta` or `--rho` for explicit
+absolute overrides. There is no warm-up or adaptation in this study.
+
+```bash
+python -m experiments.linear.analysis --metric esjd_per_dim
+python -m experiments.linear.analysis --metric esjd_per_second
+python -m experiments.linear.analysis --metric move_rate
+python -m experiments.linear.analysis --metric path_esjd
+```
+
+Throughput is the sum of per-transition endpoint jumps divided by timed
+batch execution seconds. This includes the jump reduction and excludes
+compilation, FFBS, encoding, and host transfers. Compare like batch sizes
+on the same device. Its ribbons use separate seed-level estimates.
+Linear protocol 2 excludes older sequential results from analysis and skip checks.
+
+Use `--sweep D`, `T`, `variance`, `scaling`, `mesh` or `grid` to run subsets
+or custom studies. For example, `--sweep mesh --phi .5 --meshes 1 4 16` runs
+an OU diffusion using exact transitions and stationary initial variance.
+Plot it with `--x mesh_num`. For a single configuration use
+`python -m experiments.linear.experiment --kernel cd-pcnl --K 5 --M 100`.
+
+## Synthetic network SDE
+
+The same model and seed can be used for all three studies.
+
+$$
+dX^i_t = \left[-\mu_i X_t^i + \sum_{j\ne i} B_{ij} f(X_t^j)\right]dt
+       + \alpha_i s(X_t^i)dW^i_t,\qquad
+Y_k=X(t_k)+\sigma_y\epsilon_k.
+$$
+
+A non-zero $B_{ij}$ means $j \to i$. The adjacency diagonal is zero.
+Initial states are independent centred Gaussians of known standard deviation.
+The observation noise scale is known. The default model uses $f(x)=\tanh(x)$
+and $s(x)=c\tanh(\sqrt{1+x^2}/c)$ with $c=100$. Use `--drift linear` or
+`--diffusion constant` for the simpler specifications. The latter sets $s=1$.
+
+| Folder | Known in inference | Estimated |
+| --- | --- | --- |
+| `experiments/network_sde/state_smoothing` | Graph, drift and diffusion | Latent paths |
+| `experiments/network_sde/parameter_estimation` | Graph | Paths, mean reversion, active weights, volatility amplitudes |
+| `experiments/network_sde/graph_recovery` | Functional forms | Directed support, parameters and paths |
+
+Each folder has `experiment.py`, `distribute.py` and `analysis.py`. The shared
+model, Monte Carlo EM loop and row regressions live in the parent folder.
+
+### State smoothing
+
+```bash
+python -m experiments.network_sde.state_smoothing.experiment \
+    --kernel cd-pcnl --D 10 --T 501 --dt .1 --mesh-num 4
+
+python -m experiments.network_sde.state_smoothing.analysis
+```
+
+To compare all four methods against the same network at each dimension
+
+```bash
+python -m experiments.network_sde.state_smoothing.distribute \
+    --kernels csmc pcn cd-pcn cd-pcnl --sweep D --dimensions 5 10 25 50 \
+    --seeds 1234 1235 1236 --output results/network
+python -m experiments.network_sde.state_smoothing.analysis --output results/network \
+    --plots plots/network --x D --metric state_rmse --no-details
+```
+
+### Parameter estimation
+
+```bash
+python -m experiments.network_sde.parameter_estimation.experiment \
+    --kernel cd-pcnl --D 10 --T 501 --dt .1 --mesh-num 4 --iterations 10
+
+python -m experiments.network_sde.parameter_estimation.analysis
+```
+
+For each Monte Carlo EM iteration, smooth at the current parameters, then
+average the complete Euler regression statistics over all retained paths.
+Fit one regression per receiving node using its known parents. Re-estimate
+each volatility amplitude from the expected squared residuals. Re-encode
+the last physical trajectories under the new diffusion before sampling again.
+
+### Graph recovery
+
+```bash
+python -m experiments.network_sde.graph_recovery.experiment \
+    --kernel cd-pcnl --D 10 --T 501 --dt .1 --mesh-num 4 \
+    --pilot-iterations 5 --lambda-fraction .1 --iterations 10
+
+python -m experiments.network_sde.graph_recovery.analysis
+```
+
+The pilot fits all directed candidate edges. Adaptive LASSO uses the final
+pilot sufficient statistics and inverse-magnitude weights, holding the pilot
+diffusion fixed. Only the off-diagonal terms are penalised. After selecting
+the support once, refit immediately and run `--iterations` additional
+unpenalised Monte Carlo EM iterations on that graph. Both estimation studies
+end with a fresh smoothing pass at the fitted parameters. These are point
+estimates. The smoothing standard deviations condition on the fitted model.
+
+A penalty sweep on a five-node directed ring
+
+```bash
+python -m experiments.network_sde.graph_recovery.distribute \
+    --sweep penalty --fractions .025 .05 .1 .2 .4 --graph ring --D 5 \
+    --T 1001 --dt .1 --mesh-num 3 --N 7 --burnin 30 --samples 35 \
+    --pilot-iterations 4 --iterations 5 --output results/penalty
+python -m experiments.network_sde.graph_recovery.analysis --output results/penalty \
+    --plots plots/penalty --x lambda_fraction --metric f1
+```
+
+The fraction is relative to the smallest penalty giving zero off-diagonal
+weights at the fitted diagonal-only solution. The default .1 is a starting
+choice. Precision, recall, F1, directed Hamming count and exact recovery are
+evaluated off diagonal. The graph truth never enters selection. Use independent
+validation seeds if you choose a penalty from synthetic recovery scores.
+
+### Network design
+
+- `--graph fixed` uses `--degree` incoming edges per node. `erdos-renyi` uses
+  edge probability `degree/(D-1)`. `ring` gives each node one parent. `block`
+  uses within/between probabilities .8 and .05. The last two ignore degree.
+- The simulation draws $\mu_i$ in $[.8,1.2]$ and $\alpha_i$ in $[.45,.75]$,
+  with independent directed signed weights of magnitude between .7 and 1.3
+  before rescaling. Non-empty networks satisfy
+  $\|B\|_2=\kappa\min_i\mu_i$, $0<\kappa<1$. Vary this with `--sweep kappa`.
+- `--T` (alias `--steps`) counts observation times including zero. The physical
+  horizon is `(T-1)*dt`. More mesh points alone do not create extra observations.
+  `--mesh-num` sets the inference resolution. `--sim-mesh` defaults to it.
+  A larger simulation mesh must be an integer multiple of the inference mesh.
+  The mesh launcher uses a shared fine simulation across resolutions.
+- Short or highly coupled paths can make edge recovery unreliable. Inspect
+  `graph_over_time`, the regression condition numbers and the movement traces.
+  The graph-size ratio is a diagnostic. The theory for directly observed states
+  does not guarantee recovery under measurement noise or finite Monte Carlo EM.
+
+## Shared options and saved results
+
+`--N 31` gives 32 particles for the particle methods. In network studies, `--M` counts sequential
+chains per seed. `--burnin` and `--samples` apply per chain and per E-step.
+`--batch-size` controls how many paths are brought back from the device at once.
+`--saved-paths` stores the first requested retained paths per chain for the
+final pass. By default only summaries and scalar traces are stored.
+`--no-backward` selects genealogy tracing. `--no-pbar` turns off progress bars.
+
+`--delta` sets the local endpoint step size and `--rho` the Wiener correlation
+or global pCN correlation. CSMC ignores both. Global pCN ignores delta.
+The network starting scales are in `experiments/sampling.py`.
+`--adapt` adjusts a shared log scale during burn-in only. Network runs enable
+it by default. Use `--no-adapt` for strictly fixed scales. The movement trace
+is the fraction of changed reference indices for particle methods and the
+acceptance indicator for global pCN.
+
+A result is saved under `<output>/<study>/<kernel>,D=<D>,seed=<seed>,<hash>/`.
+
+- `config.json` contains the parsed scientific settings and protocol version.
+- `metrics.json` contains scalar metrics, the JAX version and device.
+- `data.npz` contains observations, truth, posterior summaries, jumps, tuning
+  histories and the relevant parameter or adjacency arrays for network runs.
+  The linear data format is described above.
+
+The ten-character hash uses sorted configuration JSON. Output location,
+verbosity, progress display and dry-run flags are excluded. Completed runs are skipped
+and incomplete directories are refused. Saves are atomic per run. A stopped
+grid resumes at its first missing run. A stopped individual run starts over.
+Plotting writes a CSV and PNGs below `<plots>/<study>`. Use `--run HASH`
+to inspect one run, `--node` to select a state and `--help` for all flags.
+
+See [AUDIT.md](AUDIT.md) for the finite-mesh target, the auxiliary density
+calculation and the numerical checks.
