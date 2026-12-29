@@ -108,7 +108,9 @@ def command(args):
         if name in ("study", "dry_run") or value is None:
             continue
         flag = name.replace("_", "-")
-        if isinstance(value, bool):
+        if isinstance(value, list):
+            cmd.extend((f"--{flag}", *map(str, value)))
+        elif isinstance(value, bool):
             cmd.append(f"--{flag}" if value else f"--no-{flag}")
         else:
             cmd.extend((f"--{flag}", str(value)))

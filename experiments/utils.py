@@ -11,7 +11,7 @@ import numpy as np
 
 from cd_ssm import KERNELS
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 def get_parser(study):
@@ -34,6 +34,17 @@ def get_parser(study):
         parser.add_argument("--M", type=int, default=1000, help="Independent one-step draws per dataset.")
     else:
         parser.add_argument("--M", type=int, default=1, help="Independent chains.")
+        parser.add_argument("--workers", type=int, default=1,
+                            help="Maximum chains batched together on the JAX device.")
+        parser.add_argument("--thin", type=int, default=1,
+                            help="Storage stride for state traces and optional paths only.")
+        parser.add_argument("--trace-nodes", "--state-trace-nodes", type=int, nargs="+",
+                            help="One to three distinct zero-based nodes (default: first three).")
+        parser.add_argument("--trace-times", type=int, nargs="+",
+                            help="One zero-based observation index per selected node.")
+        if study != "state_smoothing":
+            parser.add_argument("--trace-em", action=argparse.BooleanOptionalAction, default=False,
+                                help="Also save compact state traces for each Monte Carlo E-step.")
         parser.add_argument("--burnin", type=int, default=100)
         parser.add_argument("--samples", type=int, default=100)
         parser.add_argument("--saved-paths", type=int, default=0, help="Per chain, final smoothing pass.")
@@ -86,6 +97,15 @@ def validate(args):
     else:
         if args.T < 2 or args.burnin < 0:
             raise ValueError("Need T >= 2 and non-negative burnin.")
+        if args.workers < 1 or args.thin < 1:
+            raise ValueError("--workers and --thin must be positive.")
+        args.workers = min(args.workers, args.M)
+        nodes = args.trace_nodes if args.trace_nodes is not None else range(min(3, args.D))
+        if not 1 <= len(nodes) <= 3 or len(set(nodes)) != len(nodes) or min(nodes) < 0 or max(nodes) >= args.D:
+            raise ValueError("--trace-nodes requires one to three distinct indices in [0, D).")
+        if args.trace_times is not None and (
+                len(args.trace_times) != len(nodes) or min(args.trace_times) < 0 or max(args.trace_times) >= args.T):
+            raise ValueError("--trace-times needs one observation index in [0, T) per trace node.")
         if args.saved_paths < 0 or args.saved_paths > args.samples:
             raise ValueError("--saved-paths must lie between zero and --samples.")
     if args.rho is not None and not 0 <= args.rho < 1:

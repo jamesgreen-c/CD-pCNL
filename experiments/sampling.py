@@ -69,12 +69,10 @@ def make_sampler(args, ys, times, get_model):
             args.N, args.mesh_num, args.backward
         )
 
-    @jax.jit
     def initialise(key, xs, theta):
         init, _ = kernel(theta)
         return init(key, xs)
 
-    @jax.jit
     def sample_block(carry, theta):
         _, step = kernel(theta)
 
@@ -97,34 +95,55 @@ def make_sampler(args, ys, times, get_model):
 
         return jax.lax.scan(body, carry, xs=None, length=batch_size)
 
-    def sample(key, starting_paths, theta, pbar, accumulate=None):
-        """
-        Run independent chains sequentially. A callback can accumulate
-        sufficient statistics without retaining a full history of paths.
-        """
-        total = args.burnin + args.samples
-        path_sum = np.zeros_like(starting_paths[0])
-        square_sum = np.zeros_like(path_sum)
-        jumps = np.empty((args.M, args.samples))
-        path_jumps = np.empty_like(jumps)
-        traces = np.empty_like(jumps)
+    # Batch the independent chain axis only. Each lane has its own random
+    # stream, reference trajectory, ancestry and warm-up adaptation.
+    init_group = jax.jit(jax.vmap(initialise, in_axes=(0, 0, None)))
+    step_group = jax.jit(jax.vmap(sample_block, in_axes=(0, None)))
+    nodes = np.asarray(args.trace_nodes or list(range(min(3, args.D))))
+    if args.trace_times is None:
+        time_indices = np.rint(np.array([.05, .50, .95])[:len(nodes)] * (args.T - 1)).astype(int)
+    else:
+        time_indices = np.asarray(args.trace_times)
+    mesh_indices = time_indices * args.mesh_num
+    total = args.burnin + args.samples
+    # Restart the storage stride at the burn-in boundary so there is always
+    # at least one retained trace value, even for a large stride.
+    iterations = np.r_[np.arange(0, args.burnin, args.thin),
+                       np.arange(args.burnin, total, args.thin)]
+
+    def sample(key, starting_paths, theta, bars, accumulate=None):
+        """Stream bounded groups of chains through one shared JAX runtime."""
+        final = accumulate is None
+        record = final or args.trace_em
         rates = np.empty((args.M, total))
-        deltas = np.empty_like(rates)
-        rhos = np.empty_like(rates)
-        final_paths = []
-        saved_paths = []
+        final_paths = np.empty_like(starting_paths)
+        if record:
+            state_trace = np.empty((args.M, len(iterations), len(nodes)), dtype=starting_paths.dtype)
+        if final:
+            path_sum = np.zeros_like(starting_paths[0])
+            square_sum = np.zeros_like(path_sum)
+            jumps = np.empty((args.M, args.samples))
+            path_jumps = np.empty_like(jumps)
+            traces = np.empty_like(jumps)
+            deltas = np.empty_like(rates)
+            rhos = np.empty_like(rates)
+            saved_steps = iterations[iterations >= args.burnin]
+            saved_steps = saved_steps[len(saved_steps) - min(args.saved_paths, len(saved_steps)):]
+            saved = np.empty((args.M, len(saved_steps), *path_sum.shape), dtype=starting_paths.dtype)
+
         elapsed = 0.
-
-        for m, chain_key in enumerate(jax.random.split(key, args.M)):
-            init_key, step_key = jax.random.split(chain_key)
-            previous = starting_paths[m]
-            # Re-encode under the new alpha at every parameter update.
-            state = initialise(init_key, jnp.asarray(previous), theta)
-            carry = step_key, state, jnp.asarray(delta_0, ys.dtype), jnp.asarray(rho_0, ys.dtype), jnp.int32(0)
-
-            # Compilation and device initialisation are excluded from kernel timing.
-            execute = sample_block.lower(carry, theta).compile()
-            jax.block_until_ready(state)
+        chain_keys = jax.random.split(key, args.M)
+        for lo in range(0, args.M, args.workers):
+            hi = min(lo + args.workers, args.M)
+            group = slice(lo, hi)
+            keys = jax.vmap(jax.random.split)(chain_keys[group])
+            init_keys, step_keys = keys[:, 0], keys[:, 1]
+            previous = starting_paths[group]
+            state = init_group(init_keys, jnp.asarray(previous), theta)
+            carry = (step_keys, state, jnp.full(hi-lo, delta_0, ys.dtype),
+                     jnp.full(hi-lo, rho_0, ys.dtype), jnp.zeros(hi-lo, jnp.int32))
+            execute = step_group.lower(carry, theta).compile()
+            jax.block_until_ready(carry)
             for start in range(0, total, batch_size):
                 stop = min(start + batch_size, total)
                 count = stop - start
@@ -133,52 +152,62 @@ def make_sampler(args, ys, times, get_model):
                 jax.block_until_ready(outputs)
                 elapsed += perf_counter() - tic
                 paths, rate, valid, delta, rho = jax.device_get(outputs)
-                if not valid[:count].all() or not np.isfinite(paths[:count]).all():
+                good = valid[:, :count].all(axis=1) & np.isfinite(paths[:, :count]).all(axis=(1, 2, 3))
+                if not good.all():
+                    m = lo + np.flatnonzero(~good)[0]
                     raise FloatingPointError(f"Non-finite particle update in chain {m}, block {start}.")
 
-                rates[m, start:stop] = rate[:count]
-                deltas[m, start:stop] = delta[:count]
-                rhos[m, start:stop] = rho[:count]
+                rates[group, start:stop] = rate[:, :count]
+                if record:
+                    a, b = np.searchsorted(iterations, (start, stop))
+                    local = iterations[a:b] - start
+                    state_trace[group, a:b] = paths[:, local[:, None], mesh_indices, nodes]
+                if final:
+                    deltas[group, start:stop] = delta[:, :count]
+                    rhos[group, start:stop] = rho[:, :count]
+                    if len(saved_steps):
+                        a, b = np.searchsorted(saved_steps, (start, stop))
+                        saved[group, a:b] = paths[:, saved_steps[a:b] - start]
 
                 first = max(args.burnin - start, 0)
                 if first < count:
-                    kept = paths[first:count]
-                    before = previous if first == 0 else paths[first - 1]
                     idx = slice(start + first - args.burnin, stop - args.burnin)
-                    jumps[m, idx], path_jumps[m, idx] = jumping_distances(kept, before, args.mesh_num)
-                    traces[m, idx] = kept[:, (args.T // 2) * args.mesh_num, 0]
-                    path_sum += kept.sum(axis=0)
-                    square_sum += (kept**2).sum(axis=0)
+                    for lane, m in enumerate(range(lo, hi)):
+                        kept = paths[lane, first:count]
+                        if not final:
+                            accumulate(kept)
+                            continue
+                        before = previous[lane] if first == 0 else paths[lane, first - 1]
+                        jumps[m, idx], path_jumps[m, idx] = jumping_distances(kept, before, args.mesh_num)
+                        traces[m, idx] = kept[:, (args.T // 2) * args.mesh_num, 0]
+                        path_sum += kept.sum(axis=0)
+                        square_sum += (kept**2).sum(axis=0)
+                previous = paths[:, count - 1].copy()
+                for bar in bars[group]:
+                    bar.update(count)
+            final_paths[group] = previous
 
-                    if accumulate is not None:
-                        accumulate(kept)
-                    n_save = min(len(kept), max(0, args.saved_paths - idx.start))
-                    if n_save:
-                        saved_paths.extend(kept[:n_save].copy())
-
-                previous = paths[count - 1].copy()
-                pbar.update(count)
-
-            final_paths.append(previous)
-
-        draws = args.M * args.samples
-        mean = path_sum / draws
-        variance = np.maximum(square_sum / draws - mean**2, 0.)
-        results = dict(
-            mean_path=mean,
-            std_path=np.sqrt(variance),
-            endpoint_jumps=jumps,
-            path_jumps=path_jumps,
-            trace=traces,
-            rates=rates,
-            deltas=deltas,
-            rhos=rhos,
-            kernel_seconds=elapsed,
-            kernel_evaluations=args.M * batch_size * int(np.ceil(total / batch_size)),
-        )
-        if saved_paths:
-            results["paths"] = np.asarray(saved_paths).reshape(args.M, -1, *mean.shape)
-        return np.asarray(final_paths), results
+        results = dict(rates=rates)
+        if record:
+            results.update(state_trace=state_trace, trace_nodes=nodes, trace_times=time_indices,
+                           trace_iterations=iterations)
+        if final:
+            draws = args.M * args.samples
+            mean = path_sum / draws
+            results.update(
+                mean_path=mean,
+                std_path=np.sqrt(np.maximum(square_sum / draws - mean**2, 0.)),
+                endpoint_jumps=jumps,
+                path_jumps=path_jumps,
+                trace=traces,
+                deltas=deltas,
+                rhos=rhos,
+                kernel_seconds=elapsed,
+                kernel_evaluations=args.M * batch_size * int(np.ceil(total / batch_size)),
+            )
+            if len(saved_steps):
+                results.update(paths=saved, path_iterations=saved_steps)
+        return final_paths, results
 
     return sample
 
