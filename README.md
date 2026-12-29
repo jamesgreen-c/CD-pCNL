@@ -234,13 +234,66 @@ validation seeds if you choose a penalty from synthetic recovery scores.
   The graph-size ratio is a diagnostic. The theory for directly observed states
   does not guarantee recovery under measurement noise or finite Monte Carlo EM.
 
+### Parallel network chains and compact traces
+
+All three network launchers accept the same chain and storage options in
+both `experiment` and `distribute`. For example, run four chains, two at a
+time, and plot three coordinates without storing any full posterior draws.
+
+```bash
+python -m experiments.network_sde.parameter_estimation.experiment \
+    --kernel cd-pcnl --D 10 --T 501 --M 4 --workers 2 \
+    --burnin 100 --samples 500 --batch-size 10 --thin 5 --saved-paths 0 \
+    --trace-nodes 0 4 7 --trace-times 25 250 475 --output results/network
+python -m experiments.network_sde.parameter_estimation.analysis \
+    --output results/network --plots plots/network
+```
+
+- `--M` is the number of chains per dataset. `--workers` (default 1) limits
+  concurrent chains. JAX vectorises a group of chains on the current device,
+  with independent random keys and adaptation. Groups run sequentially,
+  including a smaller final group when needed. Each chain gets a progress
+  bar. Experiments in a sweep still run one at a time. For limited GPU
+  memory, reduce `--workers` or `--batch-size` (paths per chain per block).
+- `--burnin` and `--samples` apply to each chain in every smoothing pass.
+  MCEM pools the sufficient statistics from all chains before each update.
+  Each chain continues from its own last trajectory. Final smoothing uses
+  one shared fitted parameter vector.
+- `--trace-nodes` selects one to three distinct zero-based node indices.
+  `--trace-times` pairs them in order with zero-based **observation**
+  indices, including time zero. The defaults use the first up to three
+  nodes at 5%, 50% and 95% of the horizon, rounded to observation times.
+  Omit explicit indices for sweeps that include smaller dimensions or horizons.
+- `--thin` (default 1) controls trace and full-path storage only. The stride
+  restarts at the first post-burn-in iteration. All post-burn-in draws
+  contribute to the smoothing moments, ESJD and MCEM updates. The legacy
+  scalar `trace` at node 0 and the middle observation remains unthinned.
+- `--saved-paths` caps the number of most recent thinned post-burn-in paths
+  per chain in the final pass (default 0). If enabled, `paths` and
+  `path_iterations` record these draws and their iteration indices.
+- In `data.npz`, `state_trace` has axes (chain, stored iteration, node–time
+  pair). `trace_nodes`, `trace_times` and `trace_iterations` give the indices.
+  It includes warm-up. The optional `--trace-em` in parameter and graph
+  studies additionally saves `em_state_trace` with a leading E-step axis.
+  E-step k (zero-based) uses the parameters at history index k.
+  `mu_history`, `B_history`, `alpha_history` and `em_elapsed_seconds`
+  include initialisation and every shared MCEM update, irrespective of thinning.
+- Detailed analysis writes `state_paths_and_traces.png` with pooled
+  mean ± 2 SD, the latent truth and observations, and separate post-burn-in
+  traces for each chain at the marked times. Older runs use their single
+  midpoint trace. Parameter and graph analyses add `parameter_traces.png`
+  for each selected node's mean reversion, volatility and strongest true
+  incoming edge (first off-diagonal entry if none). Truth is used for
+  evaluation only. The parameter curves show point estimates by MCEM
+  iteration. Use `--no-details` for aggregate figures only.
+- The network protocol version and run hashes changed. Old results remain
+  readable. Worker count is part of the run identity because timing depends
+  on parallelism. Kernel seconds measure the final smoothing pass across all
+  groups, excluding compilation and host-side statistics.
+
 ## Shared options and saved results
 
-`--N 31` gives 32 particles for the particle methods. In network studies, `--M` counts sequential
-chains per seed. `--burnin` and `--samples` apply per chain and per E-step.
-`--batch-size` controls how many paths are brought back from the device at once.
-`--saved-paths` stores the first requested retained paths per chain for the
-final pass. By default only summaries and scalar traces are stored.
+`--N 31` gives 32 particles for the particle methods.
 `--no-backward` selects genealogy tracing. `--no-pbar` turns off progress bars.
 
 `--delta` sets the local endpoint step size and `--rho` the Wiener correlation
