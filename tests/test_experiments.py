@@ -145,9 +145,10 @@ def test_network_studies(study):
                "--burnin", "3", "--samples", "5", "--batch-size", "3", "--no-pbar",
                "--saved-paths", "2"]
     if study != "state_smoothing":
-        options += ["--iterations", "1"]
+        options += ["--updates", "2", "--initial-burnin", "3", "--final-burnin", "3",
+                    "--final-samples", "5"]
     if study == "graph_recovery":
-        options += ["--pilot-iterations", "1", "--lambda-fraction", "1"]
+        options += ["--pilot-updates", "1", "--lambda-fraction", "1"]
     args = arguments(study, *options)
     metrics, data = experiment(args)
     assert np.isfinite(metrics["state_rmse"])

@@ -37,8 +37,9 @@ def test_parallel_traces_match_full_draws(kernel):
 
 @pytest.mark.parametrize("study", ["parameter_estimation", "graph_recovery"])
 def test_parallel_mcem(study):
-    extra = ["--pilot-iterations", "1"] if study == "graph_recovery" else []
-    args = options(study, "--iterations", "2", *extra)
+    extra = ["--pilot-updates", "1"] if study == "graph_recovery" else []
+    args = options(study, "--updates", "3", "--initial-burnin", "3", "--final-burnin", "3",
+                   "--final-samples", "7", *extra)
     _, serial = experiment(args)
     args.workers = 3
     args.trace_em = True
@@ -48,11 +49,13 @@ def test_parallel_mcem(study):
     assert_array_equal(data["trace_nodes"], [0, 1, 2])
     assert_array_equal(data["trace_times"], [0, 4, 8])
     assert_array_equal(data["trace_iterations"], [0, 3])
-    count = 2 + int(study == "graph_recovery")
-    assert data["em_state_trace"].shape == (count, 3, 2, 3)
+    count = 3
+    assert data["em_state_trace"].shape == (len(data["em_trace_updates"]), 3, 7, 3)
     assert data["em_elapsed_seconds"].shape == (count + 1,)
     assert np.all(np.diff(data["em_elapsed_seconds"]) > 0)
-    for name in ("mu_history", "B_history", "alpha_history", "mean_path", "em_move_rate"):
+    for name in ("mu_history", "B_history", "alpha_history"):
+        assert_allclose(data[name], serial[name][data["parameter_updates"]], atol=1.e-9)
+    for name in ("mean_path", "em_move_rate", "em_loss", "em_grad_norm"):
         assert_allclose(data[name], serial[name], atol=1.e-9)
 
 
