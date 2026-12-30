@@ -1,5 +1,8 @@
 """
-Monte Carlo M-step for the network SDE.
+Graph selection utilities and reference weighted regression for tests.
+
+The training loop uses autodifferentiation. Only the one-off adaptive
+LASSO selection needs these sufficient statistics at runtime.
 
 Each row has D regressors. Column i of row i contains -X_i, so that the
 coefficient on the diagonal is mu_i. All other columns contain f(X_j).

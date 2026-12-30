@@ -135,3 +135,27 @@ def initialise_path(ys, num):
     increments = ys[1:] - ys[:-1]
     segments = ys[:-1, None] + increments[:, None] * fractions[None, :, None]
     return np.concatenate((segments.reshape(-1, ys.shape[-1]), ys[-1:]))
+
+
+def complete_data_loss(theta, paths, ys, times, args):
+    """Mean negative log p_theta(X,Y) per mesh increment and coordinate.
+
+    Paths have shape (draw, mesh point, node). The score is evaluated in
+    physical coordinates, holding the smoothing samples fixed. Include the
+    Gaussian normalisers, in particular the parameter-dependent diffusion.
+    """
+    import jax
+    from jax.scipy.stats import norm
+    from cd_ssm.dynamics import mesh_times, log_observation
+
+    dynamics = get_dynamics(theta, args)
+    ts, hs = mesh_times(times, args.mesh_num)
+
+    def nll(xs):
+        means, stds = jax.vmap(dynamics.transition)(ts, xs[:-1], hs)
+        initial = norm.logpdf(xs[0], 0., dynamics.initial_std).sum()
+        latent = norm.logpdf(xs[1:], means, stds).sum()
+        observed = log_observation(ys, xs[::args.mesh_num], args.obs_sigma).sum()
+        return -(initial + latent + observed) / xs[1:].size
+
+    return jax.vmap(nll)(jax.lax.stop_gradient(paths)).mean()

@@ -1,4 +1,5 @@
-"""State smoothing, parameter estimation and directed graph recovery."""
+"""State smoothing, stochastic gradient EM and directed graph recovery."""
+from argparse import Namespace
 from contextlib import ExitStack
 from time import perf_counter
 
@@ -8,125 +9,60 @@ from tqdm import tqdm
 
 from experiments import sampling
 from experiments.network_sde import estimation, model
-from experiments.network_sde.model import Parameters
+
+
+def smoothing_args(args):
+    """Keep the final fixed-target chain budget separate from E-step sampling."""
+    if args.study == "state_smoothing":
+        return args
+    return Namespace(**{**vars(args), "burnin": args.final_burnin, "samples": args.final_samples,
+                        "adapt": False})
 
 
 def fit(args, ys, times, known_graph=None, known_theta=None):
-    """
-    State smoothing uses the known graph and model parameters.
-    Parameter estimation uses only the edge mask. Graph recovery starts
-    with every off-diagonal coefficient free.
-    The truth is never passed to an unknown-parameter update.
-    """
-    D = ys.shape[1]
-    h = args.dt / args.mesh_num
     key = jax.random.PRNGKey(args.seed)
-    sample = sampling.make_sampler(args, ys, times, lambda theta: model.get_dynamics(theta, args))
-
     paths = np.repeat(model.initialise_path(ys, args.mesh_num)[None], args.M, axis=0)
-    fit_graph = known_graph is None
-    if fit_graph:
-        adjacency = ~np.eye(D, dtype=bool)
-    else:
-        adjacency = known_graph.copy()
-
+    adjacency = ~np.eye(args.D, dtype=bool) if known_graph is None else known_graph.copy()
+    start = perf_counter()
+    scales = blocks = None
     if known_theta is None:
-        theta = Parameters(
-            np.full(D, args.initial_mu), np.zeros((D, D)), np.full(D, args.initial_alpha)
-        )
-        iterations = args.iterations
+        from experiments.network_sde.config import Config
+        from experiments.network_sde.training import Trainer
+
+        trainer = Trainer(args, Config.from_args(args), ys, times)
+        blocks = trainer.initialise, trainer.sample_block
+        key, train_key = jax.random.split(key)
+        theta, adjacency, paths, scales, diagnostics = trainer.fit(train_key, paths, adjacency)
     else:
         theta = known_theta
-        iterations = 0
+        diagnostics = dict(mu_history=theta.mu[None], B_history=theta.B[None],
+                           alpha_history=theta.alpha[None], em_elapsed_seconds=np.array([0.]),
+                           em_move_rate=np.empty(0), stability_scale=np.empty(0), gram_condition=np.empty(0))
 
-    pilot = args.pilot_iterations if fit_graph else 0
-    updates = pilot + iterations
-    total = (updates + 1) * (args.burnin + args.samples)
-    history = [theta]
-    conditions, factors, rates = [], [], []
-    diagnostics = {}
-    start = perf_counter()
-
-    update_seconds = [0.]
+    final = smoothing_args(args)
+    sample = sampling.make_sampler(final, ys, times, lambda p: model.get_dynamics(p, final), blocks=blocks)
+    _, sample_key = jax.random.split(key)
     with ExitStack() as stack:
-        bars = [stack.enter_context(tqdm(
-            total=total, position=m, disable=not args.pbar, dynamic_ncols=True,
-            desc=f"{args.kernel} | chain {m+1}"
-        )) for m in range(args.M)]
-
-        def phase(label):
-            for m, bar in enumerate(bars):
-                bar.set_description(f"{args.kernel} | chain {m+1} | {label}")
-
-        for iteration in range(updates):
-            stats = None
-
-            def accumulate(batch):
-                nonlocal stats
-                batch_stats = estimation.sufficient_statistics(
-                    batch, h, args.drift, args.diffusion, args.clip
-                )
-                stats = estimation.combine_statistics(stats, batch_stats)
-
-            phase(f"EM {iteration+1}/{updates}")
-            key, sample_key = jax.random.split(key)
-            paths, draws = sample(sample_key, paths, theta, bars, accumulate)
-            if args.trace_em:
-                if iteration == 0:
-                    diagnostics["em_state_trace"] = np.empty(
-                        (updates, *draws["state_trace"].shape), dtype=draws["state_trace"].dtype
-                    )
-                diagnostics["em_state_trace"][iteration] = draws["state_trace"]
-            rates.append(draws["rates"][:, args.burnin:].mean())
-            stats = estimation.mean_statistics(stats, args.samples * args.M)
-
-            theta, condition, factor = estimation.fit_parameters(stats, adjacency, args.drift, h)
-            if iteration + 1 == pilot:
-                # Select once. Refit without shrinkage on this support, then
-                # run the remaining E-steps with the reduced model.
-                diagnostics["B_pilot"] = theta.B
-                diagnostics["mu_pilot"] = theta.mu
-                diagnostics["alpha_pilot"] = theta.alpha
-                adjacency, lasso = estimation.adaptive_lasso(
-                    stats, theta, h, args.lambda_fraction, args.lasso_power
-                )
-                diagnostics.update(lasso)
-                theta, condition, factor = estimation.fit_parameters(stats, adjacency, args.drift, h)
-
-            history.append(theta)
-            conditions.append(condition)
-            factors.append(factor)
-            update_seconds.append(perf_counter() - start)
-            for bar, chain_rates in zip(bars, draws["rates"]):
-                bar.set_postfix(move=f"{chain_rates[args.burnin:].mean():.3f}", edges=int(adjacency.sum()))
-            del draws
-
-        # Recompute the smoothing distribution at the final parameter estimate.
-        phase("smoothing")
-        key, sample_key = jax.random.split(key)
-        _, results = sample(sample_key, paths, theta, bars)
+        bars = []
+        if known_theta is not None:
+            bars = [stack.enter_context(tqdm(
+                total=final.burnin + final.samples, position=m, disable=not args.pbar,
+                dynamic_ncols=True, desc=f"{args.kernel} | chain {m+1} | smoothing"
+            )) for m in range(args.M)]
+        elif args.pbar:
+            tqdm.write(f"Final smoothing at fixed parameters ({final.burnin} burn-in, "
+                       f"{final.samples} draws per chain)")
+        _, results = sample(sample_key, paths, theta, bars, scales=scales)
 
     results.update(diagnostics)
-    results.update(
-        A_fit=adjacency,
-        mu_fit=theta.mu,
-        B_fit=theta.B,
-        alpha_fit=theta.alpha,
-        mu_history=np.stack([item.mu for item in history]),
-        B_history=np.stack([item.B for item in history]),
-        alpha_history=np.stack([item.alpha for item in history]),
-        gram_condition=np.asarray(conditions),
-        stability_scale=np.asarray(factors),
-        em_move_rate=np.asarray(rates),
-        em_elapsed_seconds=np.asarray(update_seconds),
-        inference_seconds=perf_counter() - start,
-    )
+    results.update(A_fit=adjacency, mu_fit=theta.mu, B_fit=theta.B, alpha_fit=theta.alpha,
+                   inference_seconds=perf_counter() - start)
     return results
 
 
 def evaluate(args, results, xs, A, theta):
     """Use synthetic truth only for post-fit evaluation."""
-    metrics = sampling.sampler_metrics(results, args)
+    metrics = sampling.sampler_metrics(results, smoothing_args(args))
     mean = results["mean_path"]
     error = mean - xs
     metrics.update(
@@ -144,7 +80,10 @@ def evaluate(args, results, xs, A, theta):
             mu_rmse=float(np.sqrt(np.mean((results["mu_fit"] - theta.mu)**2))),
             alpha_rmse=float(np.sqrt(np.mean((results["alpha_fit"] - theta.alpha)**2))),
             B_rmse=float(np.sqrt(np.mean((results["B_fit"] - theta.B)**2))),
-            max_condition=float(results["gram_condition"].max()),
+            updates=args.updates,
+            learning_seconds=float(results["em_elapsed_seconds"][-1]),
+            training_transitions=args.M * (args.initial_burnin + args.updates * (args.burnin + args.samples)),
+            final_loss=float(results["em_loss"][-1]),
             projected_updates=int(np.sum(results["stability_scale"] < 1.)),
         )
         if A.any():
