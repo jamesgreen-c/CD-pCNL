@@ -67,16 +67,30 @@ AXES = {
 }
 
 
+def result_paths(args, study):
+    """Select an explicit run directory or discover runs under the results root."""
+    if args.run:
+        path = Path(args.run).expanduser()
+        if path.is_dir():
+            return [path]
+        if path.is_absolute() or path.parent != Path(".") or path.exists():
+            raise SystemExit(f"Run directory does not exist or is not a directory: {path}")
+
+    output = Path(args.output).expanduser()
+    root = output if output.name == study else output / study
+    return [p for p in sorted(root.glob("*,D=*,seed=*,*"))
+            if p.is_dir() and (not args.run or p.name.endswith(args.run))]
+
+
 def read_results(args, study):
-    root = Path(args.output) / study
-    if study == "linear" and not root.is_dir() and Path(args.output).name == "linear":
-        root = Path(args.output)
     records = []
-    for path in sorted(root.glob("*,D=*,seed=*,*")):
-        if not path.is_dir() or (args.run and not path.name.endswith(args.run)):
-            continue
+    for path in result_paths(args, study):
         try:
             config = json.loads((path / "config.json").read_text())
+            if config.get("study") != study:
+                if args.run:
+                    raise SystemExit(f"{path} belongs to {config.get('study')}, not {study}.")
+                continue
             if study == "linear" and config.get("protocol_version") != 2:
                 continue
             if args.kernel and config["kernel"] != args.kernel:
@@ -94,8 +108,22 @@ def read_results(args, study):
             continue
         records.append((path, config, metrics))
     if not records:
-        raise SystemExit(f"No matching results in {root}.")
+        raise SystemExit(f"No matching results for {args.run or args.output} ({study}).")
     return records
+
+
+def run_plot_folder(args, path, study):
+    """Keep detailed figures next to their data, unless explicitly overridden."""
+    return (Path(args.plots).expanduser() / study / path.name
+            if args.plots else path / "plots")
+
+
+def summary_plot_folder(args, records, study):
+    """A selected run gets its own summary. Sweeps get a study-level summary."""
+    if args.run and len(records) == 1:
+        return run_plot_folder(args, records[0][0], study)
+    return (Path(args.plots).expanduser() / study
+            if args.plots else records[0][0].parent / "plots")
 
 
 def save_summary(records, path):
@@ -242,15 +270,11 @@ def plot_path(config, data, folder, node):
 def analysis(study, extra_plots=None):
     linear = study == "linear"
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    if linear:
-        parser.add_argument("--input", "--output", "--results", dest="output", default="results",
-                            help="Results root or its linear subdirectory.")
-        parser.add_argument("--plots", help="Optional alternative parent directory for plots.")
-    else:
-        parser.add_argument("--output", default="results")
-        parser.add_argument("--plots", default="plots")
+    parser.add_argument("--input", "--output", "--results", dest="output", default="results",
+                        help="Results root or its study subdirectory.")
+    parser.add_argument("--plots", help="Optional alternative parent directory for plots.")
     parser.add_argument("--kernel", choices=KERNELS)
-    parser.add_argument("--run", help="Filter on the final configuration hash.")
+    parser.add_argument("--run", help="Path to a run directory (or its configuration hash).")
     parser.add_argument("--mesh-num", type=int)
     parser.add_argument("--D", type=int, default=10, help="Fixed D in the second scaling panel.")
     parser.add_argument("--T", type=int, default=25, help="Fixed T in the first scaling panel.")
@@ -272,12 +296,8 @@ def analysis(study, extra_plots=None):
     args = parser.parse_args()
 
     records = read_results(args, study)
-    if linear:
-        from experiments.linear.analysis import new_plot_folder
-        folder = new_plot_folder(args, records)
-    else:
-        folder = Path(args.plots) / study
-        folder.mkdir(exist_ok=True, parents=True)
+    folder = summary_plot_folder(args, records, study)
+    folder.mkdir(exist_ok=True, parents=True)
     save_summary(records, folder / "summary.csv")
 
     if linear:
@@ -288,8 +308,8 @@ def analysis(study, extra_plots=None):
 
     if args.details or args.run:
         for path, config, _ in records:
-            target = folder / path.name
-            target.mkdir(exist_ok=True)
+            target = run_plot_folder(args, path, study)
+            target.mkdir(exist_ok=True, parents=True)
             if not 0 <= args.node < config["D"]:
                 parser.error("Choose a valid node index.")
             with np.load(path / "data.npz", allow_pickle=False) as data:

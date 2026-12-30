@@ -11,7 +11,7 @@ import numpy as np
 
 from cd_ssm import KERNELS
 
-PROTOCOL_VERSION = 2
+LEARNING_STUDIES = ("parameter_estimation", "graph_recovery")
 
 
 def get_parser(study):
@@ -33,20 +33,23 @@ def get_parser(study):
         parser.add_argument("--K", type=int, default=50, help="Independent datasets.")
         parser.add_argument("--M", type=int, default=1000, help="Independent one-step draws per dataset.")
     else:
-        parser.add_argument("--M", type=int, default=1, help="Independent chains.")
+        parser.add_argument("--M", type=int, default=1, help="Chains with separate random streams.")
         parser.add_argument("--workers", type=int, default=1,
                             help="Maximum chains batched together on the JAX device.")
         parser.add_argument("--thin", type=int, default=1,
-                            help="Storage stride for state traces and optional paths only.")
+                            help="Storage stride for parameter updates, state traces and optional paths.")
         parser.add_argument("--trace-nodes", "--state-trace-nodes", type=int, nargs="+",
                             help="One to three distinct zero-based nodes (default: first three).")
         parser.add_argument("--trace-times", type=int, nargs="+",
                             help="One zero-based observation index per selected node.")
         if study != "state_smoothing":
             parser.add_argument("--trace-em", action=argparse.BooleanOptionalAction, default=False,
-                                help="Also save compact state traces for each Monte Carlo E-step.")
-        parser.add_argument("--burnin", type=int, default=100)
-        parser.add_argument("--samples", type=int, default=100)
+                                help="Save compact E-step traces at stored parameter updates.")
+        unit = "per parameter update" if study in LEARNING_STUDIES else "for smoothing"
+        parser.add_argument("--burnin", type=int, default=100,
+                            help=f"Discarded transitions per chain {unit} (default %(default)s).")
+        parser.add_argument("--samples", type=int, default=100,
+                            help=f"Retained draws per chain {unit} (default %(default)s).")
         parser.add_argument("--saved-paths", type=int, default=0, help="Per chain, final smoothing pass.")
         parser.add_argument("--adapt", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--batch-size", type=int, default=10)
@@ -71,11 +74,27 @@ def get_parser(study):
         parser.add_argument("--sim-mesh", type=int, default=None)
         parser.add_argument("--initial-alpha", type=float, default=.6,
                             help="Initial diffusion estimate and proposal scale reference.")
-        if study in ("parameter_estimation", "graph_recovery"):
-            parser.add_argument("--iterations", type=int, default=10, help="Unpenalised MCEM iterations.")
+        if study in LEARNING_STUDIES:
+            parser.set_defaults(burnin=0, samples=5)
+            parser.add_argument("--updates", type=int, default=1000,
+                                help="Total gradient updates, including graph pilot updates.")
+            parser.add_argument("--initial-burnin", type=int, default=100,
+                                help="One-time warm-up before the first update.")
+            parser.add_argument("--final-burnin", type=int, default=100,
+                                help="Discarded draws in the final fixed-parameter pass.")
+            parser.add_argument("--final-samples", type=int, default=200,
+                                help="Retained draws in the final fixed-parameter pass.")
+            parser.add_argument("--lr", type=float, default=1e-3,
+                                help="Initial Adam learning rate.")
+            parser.add_argument("--max-grad-norm", type=float, default=10.,
+                                help="Global gradient clipping threshold before Adam.")
+            parser.add_argument("--decay-steps", type=int,
+                                help="Number of updates per exponential learning-rate decay period.")
+            parser.add_argument("--decay-rate", type=float,
+                                help="Learning rate multiplier per decay period.")
             parser.add_argument("--initial-mu", type=float, default=1.)
         if study == "graph_recovery":
-            parser.add_argument("--pilot-iterations", type=int, default=5)
+            parser.add_argument("--pilot-updates", type=int, help="Default: first 25%% of updates.")
             parser.add_argument("--lambda-fraction", type=float, default=.1)
             parser.add_argument("--lasso-power", type=float, default=1.)
     return parser
@@ -86,7 +105,7 @@ def validate(args):
         if isinstance(value, float) and not np.isfinite(value):
             raise ValueError(f"{name} must be finite.")
     for name in ("D", "N", "M", "K", "samples", "mesh_num", "dt", "obs_sigma", "batch_size",
-                 "x_sigma", "initial_mu", "initial_alpha", "iterations", "pilot_iterations", "clip"):
+                 "x_sigma", "initial_mu", "initial_alpha", "updates", "final_samples", "lr", "max_grad_norm", "clip"):
         if getattr(args, name, 1) <= 0:
             raise ValueError(f"{name} must be positive.")
     if not 0 <= args.seed < 2**32:
@@ -106,8 +125,20 @@ def validate(args):
         if args.trace_times is not None and (
                 len(args.trace_times) != len(nodes) or min(args.trace_times) < 0 or max(args.trace_times) >= args.T):
             raise ValueError("--trace-times needs one observation index in [0, T) per trace node.")
-        if args.saved_paths < 0 or args.saved_paths > args.samples:
-            raise ValueError("--saved-paths must lie between zero and --samples.")
+        if args.saved_paths < 0 or args.saved_paths > getattr(args, "final_samples", args.samples):
+            raise ValueError("--saved-paths must fit in the final smoothing sample budget.")
+        if args.study in LEARNING_STUDIES:
+            if min(args.initial_burnin, args.final_burnin) < 0:
+                raise ValueError("Initial and final burn-in must be non-negative.")
+            if (args.decay_steps is None) != (args.decay_rate is None):
+                raise ValueError("Specify both --decay-steps and --decay-rate.")
+            if args.decay_steps is not None and (args.decay_steps < 1 or not 0 < args.decay_rate <= 1):
+                raise ValueError("Use positive decay steps and a decay rate in (0, 1].")
+            if args.study == "graph_recovery":
+                if args.pilot_updates is None:
+                    args.pilot_updates = max(1, args.updates // 4)
+                if not 0 < args.pilot_updates < args.updates:
+                    raise ValueError("Graph recovery requires 0 < pilot updates < total updates.")
     if args.rho is not None and not 0 <= args.rho < 1:
         raise ValueError("Need 0 <= rho < 1.")
     if args.delta is not None and args.delta <= 0:
@@ -145,7 +176,7 @@ def validate(args):
 def run_configuration(args):
     ignored = {"output", "dry_run", "pbar", "verbose"}
     config = {k: v for k, v in vars(args).items() if k not in ignored}
-    config["protocol_version"] = 2 if args.study == "linear" else PROTOCOL_VERSION
+    config["protocol_version"] = 3 if args.study in LEARNING_STUDIES else 2
     return config
 
 

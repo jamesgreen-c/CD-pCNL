@@ -1,18 +1,10 @@
 """Aggregate independent one-step runs without pooling different simulation designs."""
 from copy import copy
-from pathlib import Path
 from zipfile import BadZipFile
 
 import numpy as np
 
-from experiments.analysis import analysis, plot_comparisons, plt
-
-
-def new_plot_folder(args, records):
-    """Save plots alongside the selected experiment results."""
-    folder = Path(args.plots) / "linear" if args.plots else records[0][0].parent / "plots"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+from experiments.analysis import analysis, plot_comparisons, run_plot_folder, plt
 
 
 def check_run(path, config, metrics, metric):
@@ -51,8 +43,8 @@ def plot_linear(args, records, folder):
             if args.metric != "esjd_per_second":
                 values[args.metric] = dataset_values(data, config, args.metric)
             if args.details or args.run:
-                target = folder / path.name
-                target.mkdir(exist_ok=True)
+                target = run_plot_folder(args, path, "linear")
+                target.mkdir(exist_ok=True, parents=True)
                 jumps = data["esjd"]
                 t = data["times"]
                 mean = jumps.mean(axis=0)
